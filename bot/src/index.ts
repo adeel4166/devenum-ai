@@ -12,7 +12,7 @@ import { Actor, AgentRow, ApiError, BackendApi, MergedProposal, PreviewInfo, Tea
 import { chat, ChatOptions, chunks } from "./chat";
 import { BADGE, channelAgent, findAddressedAgent, sendAs, setupTeamChannels } from "./agents";
 import { syncProjects } from "./projectsync";
-import { findSecrets, isPlatformChannel, PlatformBusyError, PlatformResult, redact, resumePlatformRuns, runPlatformUpgrade } from "./platform";
+import { findSecrets, isPlatformChannel, platformChannelConfig, PlatformBusyError, PlatformResult, redact, resumePlatformRuns, runPlatformUpgrade } from "./platform";
 import { authStatus, startLogin, submitCode } from "./claudeLogin";
 import {
   CORE_SERVICES, decisionButtons, deleteConfirmButtons, deployButtons, githubButtons, ids, previewButtons, proposalEmbed, retryButton,
@@ -205,6 +205,7 @@ async function agentConversation(channel: GuildTextBasedChannel, slug: string, a
 
 /* ------------------------------------------------------------------ #platform-upgrades */
 
+let lastPlatformHint = 0;
 async function postPlatformResult(r: PlatformResult) {
   const ch = await client.channels.fetch(r.channelId).catch(() => null);
   if (!ch || !ch.isTextBased() || !("send" in ch)) return log("warn", "platform result has no channel", { channelId: r.channelId });
@@ -219,13 +220,25 @@ async function postPlatformResult(r: PlatformResult) {
  */
 async function onPlatformMessage(m: Message<true>) {
   if (!ALLOWED.has(m.author.id)) {
-    log("warn", "platform-upgrades message ignored (author not in DISCORD_ALLOWED_USER_IDS)", { user: m.author.id, allowListEmpty: !ALLOWED.size });
-    await m.react("⛔").catch(() => undefined);
+    log("warn", "platform-upgrades message ignored (author not in DISCORD_ALLOWED_USER_IDS)", { user: m.author.id, channel: m.channelId, allowListEmpty: !ALLOWED.size });
+    // An empty allow-list is a setup mistake worth saying out loud (at most once every 10 min); strangers just get ⛔.
+    if (!ALLOWED.size && Date.now() - lastPlatformHint > 600_000) {
+      lastPlatformHint = Date.now();
+      await m.reply({ content: "⚠️ This channel is disabled: `DISCORD_ALLOWED_USER_IDS` in `bot/.env` is empty. Add the CEO's Discord user ID there and restart `devenum-bot`.", allowedMentions: { repliedUser: false, parse: [] } }).catch(() => undefined);
+    } else await m.react("⛔").catch(() => undefined);
     return;
   }
+  const hasContentIntent = client.options.intents.has(GatewayIntentBits.MessageContent);
   const text = m.content.replace(new RegExp(`<@!?${client.user!.id}>`, "g"), "").trim();
   const attachments = [...m.attachments.values()];
-  if (!text && !attachments.length) return;
+  log("info", "platform-upgrades message received", { user: m.author.id, channel: m.channelId, chars: text.length, attachments: attachments.length, messageContent: hasContentIntent });
+  if (!text && !attachments.length) {
+    // Without the privileged Message Content intent Discord delivers an empty string unless the bot is @mentioned.
+    await m.reply({ content: hasContentIntent
+      ? "👋 Tell me what to change on the platform — or attach a screenshot, document, video or voice note."
+      : "⚠️ I received your message but Discord did not give me its text: the **Message Content Intent** is off for this bot. Enable it in the Discord Developer Portal (Bot → Privileged Gateway Intents) and restart `devenum-bot` — or @mention me in the message.", allowedMentions: { repliedUser: false, parse: [] } }).catch(() => undefined);
+    return;
+  }
   const secrets = findSecrets(text);
   // Secrets are held in memory only: the message is removed from Discord history (after its attachments, if any, are
   // downloaded — their URLs die with the message) and nothing below ever echoes the CEO's text back.
@@ -785,7 +798,7 @@ function wire(c: Client) {
   c.once(Events.ClientReady, async ready => {
     log("info", "connected", {
       user: ready.user.tag, guildId: GUILD_ID, messageContent: ready.options.intents.has(GatewayIntentBits.MessageContent),
-      chatChannels: [...CHAT_CHANNELS],
+      chatChannels: [...CHAT_CHANNELS], platformChannel: platformChannelConfig(), allowedUsers: ALLOWED.size,
     });
     try {
       const body = buildCommands();
@@ -795,6 +808,12 @@ function wire(c: Client) {
       log("error", "command registration failed", { error: (e as Error).message });
     }
     const guild = ready.guilds.cache.get(GUILD_ID) ?? await ready.guilds.fetch(GUILD_ID).catch(() => null);
+    try {
+      const matched = guild ? [...(await guild.channels.fetch()).values()].filter(ch => ch && isPlatformChannel(ch)).map(ch => `#${ch!.name} (${ch!.id})`) : [];
+      log(matched.length && ALLOWED.size ? "info" : "warn", matched.length
+        ? `platform-upgrades channel ready${ALLOWED.size ? "" : " but DISABLED: DISCORD_ALLOWED_USER_IDS is empty"}`
+        : "no platform-upgrades channel found — create #platform-upgrades or set PLATFORM_CHANNEL_ID in bot/.env", { matched });
+    } catch (e) { log("warn", "platform channel lookup failed", { error: (e as Error).message }); }
     // Sync agent channels now, then every 30 min so newly added agents get their channel without a restart.
     let lastSyncLog = "";
     const syncTeam = async () => {

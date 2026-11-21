@@ -29,11 +29,19 @@ const TIMEOUT_SEC = Math.max(60, Number(process.env.PLATFORM_TIMEOUT_SECONDS || 
 const HISTORY_FILE = path.join(RUN_DIR, "history.json");
 const HISTORY_TURNS = 8;
 
-const CHANNEL_ID = (process.env.DISCORD_PLATFORM_CHANNEL_ID || "").trim();
-const CHANNEL_NAME = (process.env.DISCORD_PLATFORM_CHANNEL_NAME || "platform-upgrades").trim().replace(/^#/, "").toLowerCase();
-/** The channel is matched by id when DISCORD_PLATFORM_CHANNEL_ID is set, otherwise by name. Threads never match. */
+/** Channel names are compared in normalised form, so "#Platform-Upgrades", "🛠-platform-upgrades" and "platform_upgrades" all match. */
+const normName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+const envList = (...keys: string[]) => keys.flatMap(k => (process.env[k] ?? "").split(",")).map(x => x.trim()).filter(Boolean);
+const CHANNEL_IDS = new Set(envList("PLATFORM_CHANNEL_ID", "DISCORD_PLATFORM_CHANNEL_ID").filter(x => /^\d{5,25}$/.test(x)));
+const CHANNEL_NAMES = new Set([...envList("PLATFORM_CHANNEL_NAME", "DISCORD_PLATFORM_CHANNEL_NAME"), "platform-upgrades"].map(normName).filter(Boolean));
+export const platformChannelConfig = () => ({ ids: [...CHANNEL_IDS], names: [...CHANNEL_NAMES] });
+/**
+ * True for the configured channel id(s) (PLATFORM_CHANNEL_ID) and for any channel whose name is PLATFORM_CHANNEL_NAME
+ * or "platform-upgrades". Threads never match. Matching is deliberately generous: access is decided by the author
+ * allow-list, not by the channel.
+ */
 export const isPlatformChannel = (ch: { id: string; name?: string | null; isThread?: () => boolean }) =>
-  !ch.isThread?.() && (CHANNEL_ID ? ch.id === CHANNEL_ID : (ch.name ?? "").toLowerCase() === CHANNEL_NAME);
+  !ch.isThread?.() && (CHANNEL_IDS.has(ch.id) || CHANNEL_NAMES.has(normName(ch.name ?? "")));
 
 /* ------------------------------------------------------------------ secrets */
 

@@ -103,7 +103,7 @@ Approval gates are unchanged: no action merges, deploys or deletes. `TRIGGER_GIT
 
 ### `#platform-upgrades`: Claude Code on the server, from Discord
 
-A message in `#platform-upgrades` (or `DISCORD_PLATFORM_CHANNEL_ID`) runs `claude --print --permission-mode bypassPermissions --allowedTools "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch"` in `/opt/devenum-ai` as the bot's own OS user, without the workspace-only deny rules of the agent channels (`bot/src/platform.ts`). Treat it as a root shell:
+A message in any channel named `platform-upgrades` (or matching `PLATFORM_CHANNEL_NAME` / `PLATFORM_CHANNEL_ID`) runs `claude --print --permission-mode bypassPermissions --allowedTools "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch"` in `/opt/devenum-ai` as the bot's own OS user, without the workspace-only deny rules of the agent channels (`bot/src/platform.ts`). Treat it as a root shell:
 
 - Only user ids in `DISCORD_ALLOWED_USER_IDS` are served — Administrators are not enough, and an empty list disables the channel. Keep the channel private.
 - Uncommitted changes to tracked files are committed as a `checkpoint:` commit before each run. One run at a time; limit `PLATFORM_TIMEOUT_SECONDS` (default 1 h).
