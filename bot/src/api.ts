@@ -1,4 +1,5 @@
-export interface Actor { id: string; tag: string }
+/** The Discord user a call is made for; `via` = the agent whose chat action triggered it (audit trail). */
+export interface Actor { id: string; tag: string; via?: string }
 
 export interface QaReport { status: "PASSED" | "WARNINGS"; score: number; findings: { severity: string; check: string; message: string; file?: string }[] }
 export interface DeployResult { projectId: number; projectName: string; name: string; port: number; url: string; kind: string }
@@ -34,6 +35,17 @@ export interface PlanTask { agentSlug: string; agentName: string; title: string;
 export interface TeamPlan { id: number; summary: string; project: { existingProjectId: number | null; name: string; category: string; techStack: string; description: string }; tasks: PlanTask[] }
 export interface DispatchResult { planId: number; project: { id: number; name: string; slug: string }; tasks: { id: number; title: string; agent: string; agentSlug: string; priority: string }[] }
 
+export interface ActiveProjectRef { id: number; name: string; slug: string; workspace: boolean }
+export interface ChatContext { projectId?: number; actionsGuide?: string }
+export interface TaskChange { id: number; title: string; status: string; priority: string; previousStatus: string; agent: string | null; project: { id: number; name: string } }
+export interface CheckResult { check: string; command: string; dir: string; branch: string; exitCode: number | null; passed: boolean; skipped: boolean; timedOut: boolean; ms: number; output: string; project: { id: number; name: string } }
+export interface ProjectAudit {
+  project: { id: number; name: string; slug: string; status: string; progressPercent: number; isFrozen: boolean };
+  tasks: { total: number; byStatus: Record<string, number> }; pendingProposals: number; pinnedDecisions: number; failedRuns7d: number;
+  workspace: { exists: boolean; branch?: string; dirtyFiles?: number; lastCommit?: string };
+  findings: { severity: "HIGH" | "MEDIUM" | "LOW"; message: string }[];
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
@@ -46,7 +58,7 @@ export class BackendApi {
     return {
       authorization: `Bearer ${this.token}`,
       "content-type": "application/json",
-      ...(actor ? { "x-discord-user-id": actor.id, "x-discord-user-tag": actor.tag } : {}),
+      ...(actor ? { "x-discord-user-id": actor.id, "x-discord-user-tag": actor.tag, ...(actor.via ? { "x-devenum-agent": actor.via } : {}) } : {}),
     };
   }
 
@@ -97,10 +109,24 @@ export class BackendApi {
   githubPush = (projectId: number, visibility: "private" | "public", actor: Actor) => this.runJob<GithubPushResult>(`/projects/${projectId}/github`, { visibility }, actor);
   autoBuild = (projectId: number, goal: string, actor: Actor) => this.runJob<AutoBuildResult>(`/projects/${projectId}/auto-build`, { goal }, actor);
   /** Chat may run up to 5 minutes on the backend (deep research / document analysis); wait a little longer than that. */
-  chat = (message: string, history: ChatTurn[], author: string, attachments: unknown[] = [], dir?: string, agentSlug?: string) =>
-    this.runJob<{ reply: string; ms: number }>("/chat", { message, history, author, attachments, dir, agentSlug }, undefined, undefined, 360_000);
-  pmChat = (message: string, history: ChatTurn[], author: string, attachments: unknown[] = [], dir?: string) =>
-    this.runJob<{ reply: string; plan: TeamPlan | null }>("/pm/chat", { message, history, author, attachments, dir }, undefined, undefined, 360_000);
+  chat = (message: string, history: ChatTurn[], author: string, attachments: unknown[] = [], dir?: string, agentSlug?: string, ctx: ChatContext = {}) =>
+    this.runJob<{ reply: string; ms: number; project?: ActiveProjectRef | null }>("/chat", { message, history, author, attachments, dir, agentSlug, ...ctx }, undefined, undefined, 360_000);
+  pmChat = (message: string, history: ChatTurn[], author: string, attachments: unknown[] = [], dir?: string, ctx: ChatContext = {}) =>
+    this.runJob<{ reply: string; plan: TeamPlan | null; project?: ActiveProjectRef | null }>("/pm/chat", { message, history, author, attachments, dir, ...ctx }, undefined, undefined, 360_000);
+
+  /* Agent chat actions (devenum-actions). `ownerSlug` makes the backend refuse tasks not assigned to that agent. */
+  updateTask = (id: number, b: { status?: string; priority?: string; title?: string; description?: string; agentSlug?: string; note?: string; ownerSlug?: string }, actor: Actor) =>
+    this.req<TaskChange>("PATCH", `/tasks/${id}`, b, actor);
+  cancelTask = (id: number, reason: string, actor: Actor) =>
+    this.req<{ id: number; title: string; previousStatus: string; status: string; dependents: number[] }>("POST", `/tasks/${id}/cancel`, { reason }, actor);
+  retryOwnTask = (id: number, ownerSlug: string | undefined, actor: Actor) => this.req<{ id: number; title: string }>("POST", `/tasks/${id}/retry`, ownerSlug ? { ownerSlug } : {}, actor);
+  pauseAgent = (slug: string, paused: boolean, actor: Actor) => this.req<{ slug: string; name: string; from: string; status: string }>("POST", `/agents/${slug}/pause`, { paused }, actor);
+  setAgentModel = (slug: string, model: string, actor: Actor) => this.req<{ slug: string; name: string; from: string; model: string }>("POST", `/agents/${slug}/model`, { model }, actor);
+  saveDoc = (projectId: number, b: { path: string; content: string; agentSlug: string }, actor: Actor) =>
+    this.req<{ path: string; bytes: number; committed: boolean; commit: string | null; project: { id: number; name: string } }>("POST", `/projects/${projectId}/docs`, b, actor);
+  workspaceCheck = (projectId: number, check: string, dir: string | undefined, actor: Actor) =>
+    this.runJob<CheckResult>(`/projects/${projectId}/check`, { check, ...(dir ? { dir } : {}) }, actor, undefined, 300_000);
+  auditProject = (projectId: number, actor: Actor) => this.req<ProjectAudit>("GET", `/projects/${projectId}/audit`, undefined, actor);
   dispatchPlan = (id: number, actor: Actor) => this.req<DispatchResult>("POST", `/pm/plans/${id}/dispatch`, {}, actor);
   discardPlan = (id: number, actor: Actor) => this.req("POST", `/pm/plans/${id}/discard`, {}, actor);
 

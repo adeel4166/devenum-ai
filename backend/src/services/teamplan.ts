@@ -4,7 +4,7 @@ import { audit } from "../audit";
 import { HttpError } from "../http";
 import { createProject } from "../routes/projects";
 import { askClaude, CHAT_TOOLS } from "./claude";
-import { attachmentBlock, ChatAttachment, chatAgent, chatRules, ChatTurn, personaHeader, transcript, withChatSlot } from "./chat";
+import { agentContext, attachmentBlock, ChatAttachment, chatAgent, ChatContextOptions, chatRules, ChatTurn, personaHeader, transcript, withChatSlot } from "./chat";
 import type { OpsActor } from "./ops";
 
 /**
@@ -24,8 +24,9 @@ const PLAN_FENCE = /```devenum-plan\s*([\s\S]*?)```/i;
 const NON_BUILDERS = new Set(["project-manager", "executive-assistant"]);
 const PRIORITIES = ["LOW", "MEDIUM", "HIGH", "CRITICAL"] as const;
 
-export async function pmChat(message: string, history: ChatTurn[], author: string, files: ChatAttachment[], dir?: string) {
+export async function pmChat(message: string, history: ChatTurn[], author: string, files: ChatAttachment[], dir?: string, ctx: ChatContextOptions = {}) {
   const pm = await chatAgent("project-manager");
+  const c = await agentContext(pm, message, history, ctx);
   const [agents, projects] = await Promise.all([
     prisma.agent.findMany({ where: { status: { not: "DISABLED" } }, orderBy: { id: "asc" } }),
     prisma.project.findMany({ orderBy: { createdAt: "desc" }, take: 30, select: { id: true, name: true, category: true, status: true, techStack: true } }),
@@ -33,9 +34,12 @@ export async function pmChat(message: string, history: ChatTurn[], author: strin
   const roster = agents.filter(a => !NON_BUILDERS.has(a.slug))
     .map(a => `- ${a.slug}: ${a.name} (${a.roleTitle})${(a.manifest as { notes?: string })?.notes ? ` — ${(a.manifest as { notes?: string }).notes}` : ""}`).join("\n");
   const prompt = `${personaHeader(pm)}
-${chatRules("Discord")}
+${chatRules("Discord", !!ctx.actionsGuide)}
 
-You lead the delivery team. When — and only when — the CEO asks you to plan, build, scope or divide work among the team, design a concrete execution plan:
+${c.block}
+
+## TEAM PLANS
+You lead the delivery team. When — and only when — the CEO asks you to plan, build, scope or divide a larger piece of work among the team, design a concrete execution plan (for a single quick task or an operational change, use your actions instead):
 - 2 to 8 ordered tasks, each assigned to the single best-suited agent; typical order: software-architect → (ui-ux-designer) → backend-developer → frontend-developer → qa-engineer (→ security-engineer / devops-engineer when relevant).
 - Tasks run strictly one after another; each must be self-contained, buildable in one focused session, and state acceptance criteria.
 - Use an existing project if the CEO refers to one; otherwise propose a new project.
@@ -56,15 +60,15 @@ ${message || "(no text — please analyse the attached file(s))"}
 
 Reply as the ${pm.name}:`;
 
-  const r = await withChatSlot(() => askClaude(prompt, Number(process.env.CHAT_TIMEOUT_MS || 300_000), { addDirs: dir ? [dir] : [], allowedTools: CHAT_TOOLS, model: pm.model }));
+  const r = await withChatSlot(() => askClaude(prompt, Number(process.env.CHAT_TIMEOUT_MS || 300_000), { addDirs: [...(dir ? [dir] : []), ...c.addDirs], allowedTools: CHAT_TOOLS, model: pm.model }));
   if (!r.ok) throw new HttpError(502, r.timedOut ? "The Project Manager ran out of time (5 minute limit). Try a more focused request." : `Claude Code error: ${r.text.slice(0, 300)}`);
 
   const m = r.text.match(PLAN_FENCE);
   const reply = r.text.replace(PLAN_FENCE, "").trim();
-  if (!m) return { reply, plan: null };
+  if (!m) return { reply, plan: null, project: c.project };
 
   let raw: Record<string, unknown>;
-  try { raw = JSON.parse(m[1].trim()); } catch { return { reply: `${reply}\n\n_(I drafted a plan but it wasn't valid — ask me to "redo the plan".)_`, plan: null }; }
+  try { raw = JSON.parse(m[1].trim()); } catch { return { reply: `${reply}\n\n_(I drafted a plan but it wasn't valid — ask me to "redo the plan".)_`, plan: null, project: c.project }; }
   const bySlug = new Map(agents.map(a => [a.slug, a]));
   const proj = (raw.project ?? {}) as Record<string, unknown>;
   const existingId = Number(proj.existingProjectId) || null;
@@ -79,7 +83,7 @@ Reply as the ${pm.name}:`;
     if (title.length < 2) return [];
     return [{ agentSlug: slug, agentName: a.name, title, description: String(t.description ?? title).trim().slice(0, 8000), priority: (PRIORITIES as readonly string[]).includes(pr) ? pr as Priority : "MEDIUM" }];
   }).slice(0, 8);
-  if (!tasks.length) return { reply, plan: null };
+  if (!tasks.length) return { reply, plan: null, project: c.project };
 
   const body: TeamPlanBody = {
     summary: String(raw.summary ?? "").slice(0, 500),
@@ -93,7 +97,7 @@ Reply as the ${pm.name}:`;
     tasks,
   };
   const saved = await prisma.teamPlan.create({ data: { plan: body as unknown as Prisma.InputJsonObject, requestedBy: author.slice(0, 80) } });
-  return { reply, plan: { id: saved.id, ...body } };
+  return { reply, plan: { id: saved.id, ...body }, project: c.project };
 }
 
 export async function getPlan(id: number) {

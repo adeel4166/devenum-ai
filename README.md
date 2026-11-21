@@ -81,6 +81,26 @@ Schema changes are additive. Apply them with `cd backend && npx prisma db push` 
 
 Slash commands: `/project-create`, `/task-add`, `/status`, `/approvals`. New `PENDING` proposals are posted to `DISCORD_APPROVAL_CHANNEL_ID` with Approve/Reject buttons; Reject opens a modal for the reason. The bot talks to the backend's `/api/bot/*` endpoints using `BOT_SERVICE_TOKEN`. Decisions are attributed to the CEO user and audited with `actorType: DISCORD_CEO`. Only the users listed in `DISCORD_ALLOWED_USER_IDS` can act; if the list is empty, only server Administrators can. `/status` is open to everyone.
 
+### Agent chat: live context, workspace access and actions
+
+Every agent conversation (dedicated channel, `@mention`, `/chat-agent`, `/ask`, and the portal chat) is built by the backend (`backend/src/services/agentContext.ts`):
+
+- **Live state** — active projects, the agent's own tasks first, other open tasks, pending proposals, the agent fleet, and all pinned project decisions.
+- **Active project** — the channel's project (`#proj-<slug>`), else one named in the conversation, else the agent's current/newest task, else the most recently active project. Its workspace (`workspaces/<slug>`) is passed to the Claude CLI with `--add-dir`, together with a file-tree summary and the last 10 commits, so agents read the real source with `Read` / `Glob` / `Grep`. Chat tools stay read-only.
+- **Guardrails enforced by the CLI, not only by the prompt** — `--disallowedTools` deny rules (`SECRET_DENY_RULES` in `services/claude.ts`) block `.env` files, key files, the platform's own directories outside `workspaces/`, and the run-as user's credentials.
+
+On Discord an agent can append a ` ```devenum-actions ` JSON block. `bot/src/chat.ts` validates each action against the agent's role, executes the permitted ones through `/api/bot/*` as the CEO who is chatting (audited with `viaAgent`), strips the JSON from the message and appends an **Execution summary** footer with the real results.
+
+| Role | Actions |
+| --- | --- |
+| Project Manager | `CREATE_PROJECT`, `CREATE_TASK`, `UPDATE_TASK`, `RETRY_TASK`, `CANCEL_TASK`, `PAUSE_OR_RESUME_AGENT`, `UPDATE_AGENT_MODEL`, `PIN_DECISION`, `TRIGGER_GITHUB_PUSH`, `AUDIT_PROJECT` |
+| Software Architect, UI/UX Designer | `SAVE_PROJECT_DOC`, `CREATE_TASK` (to developers), `PIN_DECISION` |
+| Backend, Frontend, DevOps, Mobile, Game | `CREATE_TASK`, `HANDOFF_TO_AGENT`, `RETRY_TASK` and `UPDATE_TASK` (own tasks; blocked/ready), `AUDIT_PROJECT` |
+| QA Engineer, Security Engineer | `RUN_WORKSPACE_CHECK` (`typecheck`, `test`, `git_status`), `CREATE_TASK` (to backend/frontend) |
+| Executive Assistant | `SAVE_PROJECT_DOC`, `CREATE_TASK` (to PM/Architect), `PIN_DECISION` |
+
+Approval gates are unchanged: no action merges, deploys or deletes. `TRIGGER_GITHUB_PUSH` only shows the CEO the push buttons; `CANCEL_TASK` moves a task to `BACKLOG` (nothing is deleted); tasks that are running, awaiting approval or done cannot be edited from chat; `SAVE_PROJECT_DOC` can only write Markdown under `docs/` (committed to `main` as the agent, refused if the content contains a secret); `RUN_WORKSPACE_CHECK` runs a fixed command list as `RUN_AS_USER`.
+
 ### Run
 
 ```bash

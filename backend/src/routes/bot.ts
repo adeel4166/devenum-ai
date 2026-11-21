@@ -13,6 +13,7 @@ import { discardPlan, dispatchPlan, getPlan, pmChat } from "../services/teamplan
 import { generateDailyReport } from "../services/reports";
 import { getClaudeAuth, markAlerted, reportClaudeAuthOk } from "../services/claudeAuth";
 import { pinDecision, setFrozen } from "../services/ops";
+import { auditProject, cancelTask, retryTaskFromChat, saveProjectDoc, setAgentModel, setAgentPaused, updateTaskFromChat, WORKSPACE_CHECKS, workspaceCheckJob } from "../services/agentActions";
 import { devenumServices, restartService, vpsMetrics } from "../services/sysops";
 import {
   backupJob, deleteProject, deployJob, retryTask, stopProjectDeploy,
@@ -196,15 +197,18 @@ botRouter.post("/projects/:id/handoff", wrap(async (req, res) => {
   res.status(201).json(await queueHandoff(idParam(req), discordActor(req)));
 }));
 
+/** Optional chat context from the bot: the channel's project and the role-specific actions guide for the prompt. */
+const chatCtx = { projectId: z.number().int().positive().optional(), actionsGuide: z.string().max(12000).optional() };
+
 botRouter.post("/chat", wrap(async (req, res) => {
   const b = z.object({
     message: z.string().trim().max(8000).default(""), history: chatTurns, author: z.string().max(80).default("CEO"),
     attachments: chatAttachments, dir: z.string().regex(/^\/tmp\/devenum-chat-\d+(-[a-z0-9]+)?$/).optional(),
-    agentSlug: z.string().regex(/^[a-z0-9-]{2,60}$/).optional(),
+    agentSlug: z.string().regex(/^[a-z0-9-]{2,60}$/).optional(), ...chatCtx,
   }).parse(req.body);
   if (!b.message && !b.attachments.length) throw new HttpError(400, "Send a message or attach a file");
   if (b.attachments.some(a => !b.dir || !a.path.startsWith(`${b.dir}/`))) throw new HttpError(400, "Attachments must live in the given chat folder");
-  res.status(202).json({ jobId: startChatJob(b.message, b.history, b.author, "Discord", b.attachments, b.dir, b.agentSlug).id });
+  res.status(202).json({ jobId: startChatJob(b.message, b.history, b.author, "Discord", b.attachments, b.dir, b.agentSlug, { projectId: b.projectId, actionsGuide: b.actionsGuide }).id });
 }));
 
 /* ---------------- Delete, deploy, retry, system, backup, watchdog alerts ---------------- */
@@ -214,7 +218,10 @@ botRouter.post("/projects/:id/deploy", wrap(async (req, res) => {
   res.status(202).json({ jobId: (await deployJob(idParam(req), discordActor(req))).id });
 }));
 botRouter.post("/projects/:id/deploy-stop", wrap(async (req, res) => { res.json(await stopProjectDeploy(idParam(req), discordActor(req))); }));
-botRouter.post("/tasks/:id/retry", wrap(async (req, res) => { res.json(await retryTask(idParam(req), discordActor(req))); }));
+botRouter.post("/tasks/:id/retry", wrap(async (req, res) => {
+  const { ownerSlug } = z.object({ ownerSlug: slugField.optional() }).parse(req.body ?? {});
+  res.json(ownerSlug ? await retryTaskFromChat(idParam(req), ownerSlug, discordActor(req)) : await retryTask(idParam(req), discordActor(req)));
+}));
 
 botRouter.get("/system", wrap(async (_req, res) => { res.json({ vps: await vpsMetrics(), services: await devenumServices() }); }));
 botRouter.post("/system/restart/:service", wrap(async (req, res) => {
@@ -241,24 +248,59 @@ botRouter.post("/runs/:id/alerted", wrap(async (req, res) => {
 
 const pmBody = z.object({
   message: z.string().trim().max(8000).default(""), history: chatTurns, author: z.string().max(80).default("CEO"),
-  attachments: chatAttachments, dir: z.string().regex(/^\/tmp\/devenum-chat-\d+(-[a-z0-9]+)?$/).optional(),
+  attachments: chatAttachments, dir: z.string().regex(/^\/tmp\/devenum-chat-\d+(-[a-z0-9]+)?$/).optional(), ...chatCtx,
 });
 /** Chat with the PM; if the CEO asked for a plan, the result includes a PENDING TeamPlan (id + tasks). */
 botRouter.post("/pm/chat", wrap(async (req, res) => {
   const b = pmBody.parse(req.body);
   if (!b.message && !b.attachments.length) throw new HttpError(400, "Send a message or attach a file");
   if (b.attachments.some(a => !b.dir || !a.path.startsWith(`${b.dir}/`))) throw new HttpError(400, "Attachments must live in the given chat folder");
-  res.status(202).json({ jobId: startJob("pm-chat", () => pmChat(b.message, b.history, b.author, b.attachments, b.dir)).id });
+  res.status(202).json({ jobId: startJob("pm-chat", () => pmChat(b.message, b.history, b.author, b.attachments, b.dir, { projectId: b.projectId, actionsGuide: b.actionsGuide })).id });
 }));
 botRouter.get("/pm/plans/:id", wrap(async (req, res) => { res.json(await getPlan(idParam(req))); }));
 botRouter.post("/pm/plans/:id/dispatch", wrap(async (req, res) => { res.json(await dispatchPlan(idParam(req), discordActor(req))); }));
 botRouter.post("/pm/plans/:id/discard", wrap(async (req, res) => { res.json(await discardPlan(idParam(req), discordActor(req))); }));
 
+/* ---------------- Agent chat actions (devenum-actions; role permissions are enforced by devenum-bot) ---------------- */
+
+const slugField = z.string().regex(/^[a-z0-9-]{2,60}$/);
+
+botRouter.patch("/tasks/:id", wrap(async (req, res) => {
+  const b = z.object({
+    status: z.enum(["BACKLOG", "READY", "BLOCKED"]).optional(), priority: z.enum(["LOW", "MEDIUM", "HIGH", "CRITICAL"]).optional(),
+    title: z.string().trim().min(2).max(200).optional(), description: z.string().trim().min(2).max(10000).optional(),
+    agentSlug: slugField.optional(), note: z.string().trim().max(2000).optional(), ownerSlug: slugField.optional(),
+  }).parse(req.body);
+  res.json(await updateTaskFromChat(idParam(req), b, discordActor(req)));
+}));
+botRouter.post("/tasks/:id/cancel", wrap(async (req, res) => {
+  const { reason } = z.object({ reason: z.string().trim().max(500).default("No reason given") }).parse(req.body ?? {});
+  res.json(await cancelTask(idParam(req), reason, discordActor(req)));
+}));
+botRouter.post("/agents/:slug/pause", wrap(async (req, res) => {
+  const { paused } = z.object({ paused: z.boolean() }).parse(req.body);
+  res.json(await setAgentPaused(slugField.parse(req.params.slug), paused, discordActor(req)));
+}));
+botRouter.post("/agents/:slug/model", wrap(async (req, res) => {
+  const { model } = z.object({ model: z.string().trim().max(70) }).parse(req.body);
+  res.json(await setAgentModel(slugField.parse(req.params.slug), model, discordActor(req)));
+}));
+botRouter.post("/projects/:id/docs", wrap(async (req, res) => {
+  const b = z.object({ path: z.string().trim().min(4).max(300), content: z.string().min(1).max(210_000), agentSlug: slugField }).parse(req.body);
+  res.status(201).json(await saveProjectDoc(idParam(req), b, discordActor(req)));
+}));
+botRouter.post("/projects/:id/check", wrap(async (req, res) => {
+  const b = z.object({ check: z.enum(WORKSPACE_CHECKS), dir: z.string().trim().max(200).optional() }).parse(req.body);
+  res.status(202).json({ jobId: (await workspaceCheckJob(idParam(req), b.check, b.dir, discordActor(req))).id });
+}));
+botRouter.get("/projects/:id/audit", wrap(async (req, res) => { res.json(await auditProject(idParam(req), discordActor(req))); }));
+
 /* ---------------- Decisions, freeze, reports ---------------- */
 
 botRouter.post("/projects/:id/decisions", wrap(async (req, res) => {
   const b = z.object({ title: z.string().trim().min(2).max(190), decision: z.string().trim().min(2).max(20000), rationale: z.string().trim().max(5000).optional() }).parse(req.body);
-  res.status(201).json(await pinDecision(idParam(req), b, `${discordContext(req).discordUserTag} (Discord)`, discordActor(req)));
+  const ctx = discordContext(req);
+  res.status(201).json(await pinDecision(idParam(req), b, ctx.viaAgent ? `${ctx.viaAgent} in chat with ${ctx.discordUserTag} (Discord)` : `${ctx.discordUserTag} (Discord)`, discordActor(req)));
 }));
 botRouter.post("/projects/:id/freeze", wrap(async (req, res) => {
   const { frozen } = z.object({ frozen: z.boolean() }).parse(req.body);

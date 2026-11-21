@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { wrap } from "../http";
-import { ChatAttachment, chatReply, ChatTurn } from "../services/chat";
+import { ChatAttachment, ChatContextOptions, chatReply, ChatTurn } from "../services/chat";
 import { getJob, startJob } from "../services/jobs";
 
 export const chatTurns = z.array(z.object({
@@ -14,11 +14,11 @@ export const chatAttachments = z.array(z.object({
   size: z.number().int().min(0), text: z.string().max(60_000).optional(), truncated: z.boolean().optional(), note: z.string().max(300).optional(),
 })).max(60).default([]);
 
-export function startChatJob(message: string, history: ChatTurn[], author: string, surface: "Discord" | "the Devenum AI web portal", files: ChatAttachment[] = [], dir?: string, agentSlug?: string) {
+export function startChatJob(message: string, history: ChatTurn[], author: string, surface: "Discord" | "the Devenum AI web portal", files: ChatAttachment[] = [], dir?: string, agentSlug?: string, ctx: ChatContextOptions = {}) {
   return startJob("chat", async () => {
-    const r = await chatReply(message, history, author, surface, files, dir, agentSlug);
+    const r = await chatReply(message, history, author, surface, files, dir, agentSlug, ctx);
     if (!r.ok) throw new Error(r.timedOut ? "The assistant ran out of time (5 minute limit). Try splitting the request into smaller questions." : `Claude Code error: ${r.text.slice(0, 300)}`);
-    return { reply: r.text, ms: r.ms };
+    return { reply: r.text, ms: r.ms, project: r.project };
   });
 }
 

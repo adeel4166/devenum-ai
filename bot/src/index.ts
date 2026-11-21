@@ -9,7 +9,7 @@ import {
 dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
 import { Actor, AgentRow, ApiError, BackendApi, MergedProposal, PreviewInfo, TeamPlan } from "./api";
-import { chat, chunks } from "./chat";
+import { chat, ChatOptions, chunks } from "./chat";
 import { BADGE, channelAgent, findAddressedAgent, sendAs, setupTeamChannels } from "./agents";
 import { syncProjects } from "./projectsync";
 import { authStatus, startLogin, submitCode } from "./claudeLogin";
@@ -138,11 +138,12 @@ async function onAsk(i: ChatInputCommandInteraction) {
   await i.deferReply();
   const stopTyping = keepTyping(i.channel && "sendTyping" in i.channel ? i.channel : null);
   try {
-    const r = await chat(api, i.channelId, i.user.username, prompt, files);
-    const parts = chunks(`> ${prompt.slice(0, 180).replace(/\n/g, " ")}${prompt.length > 180 ? "…" : ""}\n${fileNote(r.filesUsed, r.skipped)}\n${r.reply}`);
-    await i.editReply({ content: parts[0], allowedMentions: { parse: [] } });
-    for (const p of parts.slice(1)) await i.followUp({ content: p, allowedMentions: { parse: [] } });
-    log("info", "ask answered", { user: i.user.tag, files: r.filesUsed.length, parts: parts.length });
+    const r = await chat(api, i.channelId, i.user.username, prompt, files, "executive-assistant", await chatOptions(i.channel as GuildTextBasedChannel | null, actorOf(i)));
+    const parts = chunks(`> ${prompt.slice(0, 180).replace(/\n/g, " ")}${prompt.length > 180 ? "…" : ""}\n${fileNote(r.filesUsed, r.skipped)}\n${r.reply}${r.footer ? `\n\n${r.footer}` : ""}`);
+    const push = pushRows(r.confirmPush);
+    await i.editReply({ content: parts[0], allowedMentions: { parse: [] }, ...(parts.length === 1 ? { components: push } : {}) });
+    for (const [n, p] of parts.slice(1).entries()) await i.followUp({ content: p, allowedMentions: { parse: [] }, ...(n === parts.length - 2 ? { components: push } : {}) });
+    log("info", "ask answered", { user: i.user.tag, files: r.filesUsed.length, parts: parts.length, actions: r.actions.map(a => `${a.type}:${a.status}`) });
   } catch (e) {
     await i.editReply(chatError(e));
   } finally {
@@ -175,18 +176,27 @@ function projectIdForChannel(channel: GuildTextBasedChannel) {
   return (id && projectChannelIds.get(id)) || 0;
 }
 
+/** Context every agent turn gets: who is asking (actions run on their behalf), the channel's project, the fleet. */
+async function chatOptions(channel: GuildTextBasedChannel | null, actor: Actor): Promise<ChatOptions> {
+  return { actor, projectId: (channel && projectIdForChannel(channel)) || undefined, agents: await getAgents().catch(() => undefined), githubEnabled };
+}
+/** TRIGGER_GITHUB_PUSH never pushes: it only puts the CEO's own push buttons under the reply (max 2 projects). */
+const pushRows = (projectIds: number[]) => projectIds.slice(0, 2).map(id => githubButtons(id));
+
 /** Runs one chat turn with `slug` and posts the answer in `channel` under that agent's own name and avatar. */
-async function agentConversation(channel: GuildTextBasedChannel, slug: string, author: string, text: string, attachments: import("discord.js").Attachment[], quote?: string) {
+async function agentConversation(channel: GuildTextBasedChannel, slug: string, author: string, actor: Actor, text: string, attachments: import("discord.js").Attachment[], quote?: string) {
   const agents = await getAgents();
   const agent = agents.find(a => a.slug === slug);
   if (!agent) throw new Error(`Unknown agent ${slug}`);
   const stopTyping = keepTyping(channel);
   try {
-    const r = await chat(api, channel.id, author, text, attachments, slug);
-    const parts = chunks(`${quote ? `> ${quote.slice(0, 180).replace(/\n/g, " ")}${quote.length > 180 ? "…" : ""}\n` : ""}${fileNote(r.filesUsed, r.skipped)}${r.reply}`);
-    const projectHint = projectIdForChannel(channel);
-    await sendAs(channel, agent, client.user!.id, { parts, ...(r.plan ? { embeds: [planEmbed(r.plan)], components: [planButtons(r.plan.id)] } : { components: [pinButton(projectHint)] }) });
-    log("info", "agent replied", { agent: slug, channel: channel.id, files: r.filesUsed.length, parts: parts.length, planId: r.plan?.id ?? null });
+    const r = await chat(api, channel.id, author, text, attachments, slug, { ...(await chatOptions(channel, actor)), agents });
+    const parts = chunks(`${quote ? `> ${quote.slice(0, 180).replace(/\n/g, " ")}${quote.length > 180 ? "…" : ""}\n` : ""}${fileNote(r.filesUsed, r.skipped)}${r.reply}${r.footer ? `\n\n${r.footer}` : ""}`);
+    const projectHint = projectIdForChannel(channel) || r.project?.id || 0;
+    const push = pushRows(r.confirmPush);
+    await sendAs(channel, agent, client.user!.id, { parts, ...(r.plan ? { embeds: [planEmbed(r.plan)], components: [planButtons(r.plan.id), ...push] } : { components: [pinButton(projectHint), ...push] }) });
+    if (r.actions.some(a => a.status === "ok")) { agentCache = null; void poll(); } // paused/re-modelled agents and new tasks/projects show up right away
+    log("info", "agent replied", { agent: slug, channel: channel.id, files: r.filesUsed.length, parts: parts.length, planId: r.plan?.id ?? null, project: r.project?.id ?? null, actions: r.actions.map(a => `${a.type}:${a.status}`) });
   } finally {
     stopTyping();
   }
@@ -217,7 +227,7 @@ async function onMessage(m: Message) {
     return;
   }
   try {
-    await agentConversation(m.channel as GuildTextBasedChannel, slug, m.author.username, text, attachments);
+    await agentConversation(m.channel as GuildTextBasedChannel, slug, m.author.username, actorOf(m), text, attachments);
   } catch (e) {
     await m.reply({ content: chatError(e), allowedMentions: { repliedUser: false, parse: [] } });
   }
@@ -233,7 +243,7 @@ async function onChatAgent(i: ChatInputCommandInteraction) {
   await i.deferReply({ flags: MessageFlags.Ephemeral });
   await i.editReply(`${BADGE[slug] ?? "🤖"} Asking **${agent.name}**… the reply will appear in this channel.`);
   try {
-    await agentConversation(i.channel as GuildTextBasedChannel, slug, i.user.username, prompt, file ? [file] : [], `${i.user.username}: ${prompt}`);
+    await agentConversation(i.channel as GuildTextBasedChannel, slug, i.user.username, actorOf(i), prompt, file ? [file] : [], `${i.user.username}: ${prompt}`);
     await i.editReply(`✅ **${agent.name}** replied below.`);
   } catch (e) {
     await i.editReply(chatError(e));

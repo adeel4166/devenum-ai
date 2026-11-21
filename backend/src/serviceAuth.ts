@@ -22,7 +22,12 @@ export async function requireServiceToken(req: Request, res: Response, next: Nex
   next();
 }
 
-export const discordContext = (req: Request) => ({
-  discordUserId: String(req.headers["x-discord-user-id"] ?? "unknown").slice(0, 32),
-  discordUserTag: String(req.headers["x-discord-user-tag"] ?? "unknown").slice(0, 64),
-});
+/** Who did it: the Discord user, plus the agent whose chat action triggered the call (X-Devenum-Agent), if any. */
+export const discordContext = (req: Request): { discordUserId: string; discordUserTag: string; viaAgent?: string } => {
+  const via = String(req.headers["x-devenum-agent"] ?? "");
+  return {
+    discordUserId: String(req.headers["x-discord-user-id"] ?? "unknown").slice(0, 32),
+    discordUserTag: String(req.headers["x-discord-user-tag"] ?? "unknown").slice(0, 64),
+    ...(/^[a-z0-9-]{2,60}$/.test(via) ? { viaAgent: via } : {}),
+  };
+};
