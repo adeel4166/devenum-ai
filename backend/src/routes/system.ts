@@ -7,6 +7,7 @@ import { wrap } from "../http";
 import { allPreviews, githubConfigured } from "../services/ops";
 import { devenumServices, vpsMetrics } from "../services/sysops";
 import { getClaudeAuth } from "../services/claudeAuth";
+import { getQuota } from "../services/quota";
 
 export const systemRouter = Router();
 const writers = requireRole("CEO", "ADMIN");
@@ -60,6 +61,12 @@ systemRouter.put("/settings", writers, wrap(async (req, res) => {
 systemRouter.get("/status", wrap(async (_req, res) => {
   const auth = await getClaudeAuth();
   res.json({ globalPaused: (await loadSettings()).globalPaused, claudeAuth: { ok: auth.ok, detectedAt: auth.detectedAt, source: auth.source } });
+}));
+
+/** Live Claude plan quota (5h session / 7d weekly, from Anthropic) + internal agent usage. 60s cache; ?refresh=true bypasses it. */
+systemRouter.get("/quota", wrap(async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json(await getQuota(req.query.refresh === "true" || req.query.refresh === "1"));
 }));
 
 systemRouter.post("/pause-all", writers, wrap(async (req, res) => {

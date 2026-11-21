@@ -36,6 +36,25 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
 }
 
 /* ---------- Types ---------- */
+export interface QuotaWindow { utilization: number; resetsAt: string | null }
+export interface TokenTotals { input: number; output: number; cacheCreation: number; cacheRead: number; total: number }
+export interface UsageBucket { runs: number; succeeded: number; failed: number; running: number; executionMs: number; tokens: TokenTotals | null }
+/** GET /system/quota — Claude plan quota (from Anthropic) + internal agent usage. */
+export interface QuotaResponse {
+  generatedAt: string; cached: boolean;
+  plan: { subscriptionType: string | null; rateLimitTier: string | null; label: string } | null;
+  external: {
+    status: "ok" | "unavailable" | "not_configured"; error: string | null; fetchedAt: string | null;
+    session: QuotaWindow | null; weekly: QuotaWindow | null; weeklyOpus: QuotaWindow | null; weeklySonnet: QuotaWindow | null;
+    scoped: { label: string; percent: number; resetsAt: string | null; active: boolean }[];
+  };
+  internal: {
+    today: UsageBucket; last7d: UsageBucket;
+    perAgent: { agentId: number; slug: string; name: string; runsToday: number; runs7d: number; succeeded7d: number; failed7d: number; executionMs7d: number }[];
+    tokenSource: { kind: string; available: boolean; note: string };
+  };
+}
+
 export type Role = "CEO" | "ADMIN" | "AUDITOR";
 export interface User { id: number; name: string; email: string; role: Role }
 export interface TeamUser extends User { isActive: boolean; createdAt: string }

@@ -13,6 +13,7 @@ import { useSession } from "@/lib/session";
 import { useToast } from "@/components/toast";
 import { AgentAvatar, ErrorBox, Mono, Skeleton, StatCard } from "@/components/ui";
 import { Blueprints } from "@/components/Blueprints";
+import { QuotaTracker } from "@/components/QuotaTracker";
 
 type Mode = "build" | "task" | "ask";
 const MODES: { id: Mode; label: string; icon: typeof Rocket; help: string; placeholder: string }[] = [
@@ -281,6 +282,7 @@ export default function CommandCenter() {
   const k = data?.kpis;
   return (
     <div className="space-y-6">
+      <QuotaTracker />
       <Hero />
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         {loading && !k ? Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-28" />) : (
