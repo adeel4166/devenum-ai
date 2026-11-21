@@ -167,11 +167,29 @@ export function platformBusy(): RunState | null {
   return pendingRuns().find(r => !fs.existsSync(runPath(r.id, "exit")) && alive(Number(read(runPath(r.id, "pid")).trim()) || -1)) ?? null;
 }
 
+/**
+ * When root's Claude login is shared with the agent user (/root/.claude -> /home/<user>/.claude), a run as root rewrites
+ * .credentials.json and .claude.json as root:0600, which logs every agent (run as that user) out. Hand them back.
+ */
+const AGENT_USER = process.env.CHAT_RUN_AS_USER || process.env.RUN_AS_USER || "devenum";
+function restoreClaudeOwnership() {
+  if (process.getuid?.() !== 0) return;
+  try {
+    const home = `/home/${AGENT_USER}`;
+    if (fs.realpathSync("/root/.claude") !== path.join(home, ".claude")) return;
+    const owner = fs.statSync(home);
+    for (const f of [path.join(home, ".claude.json"), path.join(home, ".claude", ".credentials.json")]) {
+      try { if (fs.statSync(f).uid !== owner.uid) fs.chownSync(f, owner.uid, owner.gid); } catch { /* missing or mid-rename */ }
+    }
+  } catch { /* login not shared */ }
+}
+
 /** Waits for the detached CLI to finish, builds the Discord reply, and removes every file of the run. */
 async function collect(r: RunState): Promise<PlatformResult> {
   const pid = () => Number(read(runPath(r.id, "pid")).trim()) || -1;
   for (let i = 0; i < 15 && pid() < 0 && !fs.existsSync(runPath(r.id, "exit")); i++) await sleep(200);
-  while (!fs.existsSync(runPath(r.id, "exit")) && alive(pid())) await sleep(2_000);
+  while (!fs.existsSync(runPath(r.id, "exit")) && alive(pid())) { restoreClaudeOwnership(); await sleep(2_000); }
+  restoreClaudeOwnership();
   const exit = read(runPath(r.id, "exit")).trim();
   const out = read(runPath(r.id, "out.txt")).trim(), err = read(runPath(r.id, "err.txt")).trim();
   const ms = Date.now() - new Date(r.startedAt).getTime();
