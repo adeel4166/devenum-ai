@@ -12,6 +12,7 @@ import { Actor, AgentRow, ApiError, BackendApi, MergedProposal, PreviewInfo, Tea
 import { chat, ChatOptions, chunks } from "./chat";
 import { BADGE, channelAgent, findAddressedAgent, sendAs, setupTeamChannels } from "./agents";
 import { syncProjects } from "./projectsync";
+import { findSecrets, isPlatformChannel, PlatformBusyError, PlatformResult, redact, resumePlatformRuns, runPlatformUpgrade } from "./platform";
 import { authStatus, startLogin, submitCode } from "./claudeLogin";
 import {
   CORE_SERVICES, decisionButtons, deleteConfirmButtons, deployButtons, githubButtons, ids, previewButtons, proposalEmbed, retryButton,
@@ -202,6 +203,60 @@ async function agentConversation(channel: GuildTextBasedChannel, slug: string, a
   }
 }
 
+/* ------------------------------------------------------------------ #platform-upgrades */
+
+async function postPlatformResult(r: PlatformResult) {
+  const ch = await client.channels.fetch(r.channelId).catch(() => null);
+  if (!ch || !ch.isTextBased() || !("send" in ch)) return log("warn", "platform result has no channel", { channelId: r.channelId });
+  // Discord-safe pieces (<= 1950 chars, code fences kept balanced) so long logs arrive complete.
+  for (const part of chunks(r.text, 1950)) await ch.send({ content: part, allowedMentions: { parse: [] } });
+  log("info", "platform run finished", { ok: r.ok, ms: r.ms });
+}
+
+/**
+ * CEO-only root channel (see platform.ts). Stricter than the rest of the bot: the author id MUST be listed in
+ * DISCORD_ALLOWED_USER_IDS — being a server Administrator is not enough — and everyone else is ignored.
+ */
+async function onPlatformMessage(m: Message<true>) {
+  if (!ALLOWED.has(m.author.id)) {
+    log("warn", "platform-upgrades message ignored (author not in DISCORD_ALLOWED_USER_IDS)", { user: m.author.id, allowListEmpty: !ALLOWED.size });
+    await m.react("⛔").catch(() => undefined);
+    return;
+  }
+  const text = m.content.replace(new RegExp(`<@!?${client.user!.id}>`, "g"), "").trim();
+  const attachments = [...m.attachments.values()];
+  if (!text && !attachments.length) return;
+  const secrets = findSecrets(text);
+  // Secrets are held in memory only: the message is removed from Discord history (after its attachments, if any, are
+  // downloaded — their URLs die with the message) and nothing below ever echoes the CEO's text back.
+  let removed = false;
+  const removeMessage = async () => {
+    if (!secrets.length || removed) return;
+    removed = true;
+    const ok = await m.delete().then(() => true).catch(() => false);
+    await m.channel.send({ content: ok
+      ? `🔒 <@${m.author.id}> your message contained a secret, so I deleted it from the channel. I have it in memory for this run only and will not repeat it.`
+      : `⚠️ <@${m.author.id}> your message contains a secret but I could not delete it (I need **Manage Messages** here) — please delete it yourself now.`, allowedMentions: { users: [m.author.id] } });
+  };
+  if (!attachments.length) await removeMessage();
+  const stopTyping = keepTyping(m.channel);
+  try {
+    const r = await runPlatformUpgrade({
+      channelId: m.channelId, author: m.author.username, message: text, attachments, secrets,
+      onDownloaded: removeMessage,
+      onStarted: info => m.channel.send({ content: redact(`🛠 On it — running Claude Code in \`/opt/devenum-ai\`.${info.checkpoint ? ` Uncommitted changes were saved in checkpoint \`${info.checkpoint}\` first.` : ""}${info.note ? `
+-# ⚠️ ${info.note}` : ""}
+${fileNote(info.files, info.skipped)}-# The reply is posted here when the run finishes, even if I restart in between.`, secrets), allowedMentions: { parse: [] } }),
+    });
+    await postPlatformResult(r);
+  } catch (e) {
+    await removeMessage();
+    await m.channel.send({ content: redact(e instanceof PlatformBusyError ? `⏳ ${e.message}` : `❌ Could not start the run: ${(e as Error).message}`, secrets).slice(0, 1900), allowedMentions: { parse: [] } });
+  } finally {
+    stopTyping();
+  }
+}
+
 /**
  * Direct chat for allowed users. Routing: an @Agent / @Role shorthand (e.g. @PM, @Frontend) wins; otherwise the
  * channel's agent (#project-manager, #backend-engineering, …); otherwise the Executive Assistant for @Devenum AI
@@ -209,6 +264,7 @@ async function agentConversation(channel: GuildTextBasedChannel, slug: string, a
  */
 async function onMessage(m: Message) {
   if (m.author.bot || m.webhookId || !m.inGuild() || m.guildId !== GUILD_ID || !client.user) return;
+  if (isPlatformChannel(m.channel)) return onPlatformMessage(m);
   const raw = m.content.trim();
   if (raw.startsWith("/") || raw.startsWith("!")) return;
   const mentioned = m.mentions.users.has(client.user.id);
@@ -752,6 +808,8 @@ function wire(c: Client) {
     };
     setInterval(() => void syncTeam(), 30 * 60_000).unref();
     void syncTeam();
+    // Deliver #platform-upgrades results from runs that were still working when this process (re)started.
+    void resumePlatformRuns(postPlatformResult, e => log("error", "platform run delivery failed", { error: e.message }));
     void poll();
     if (!pollTimer) pollTimer = setInterval(() => void poll(), POLL_MS);
   });

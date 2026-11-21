@@ -101,6 +101,16 @@ On Discord an agent can append a ` ```devenum-actions ` JSON block. `bot/src/cha
 
 Approval gates are unchanged: no action merges, deploys or deletes. `TRIGGER_GITHUB_PUSH` only shows the CEO the push buttons; `CANCEL_TASK` moves a task to `BACKLOG` (nothing is deleted); tasks that are running, awaiting approval or done cannot be edited from chat; `SAVE_PROJECT_DOC` can only write Markdown under `docs/` (committed to `main` as the agent, refused if the content contains a secret); `RUN_WORKSPACE_CHECK` runs a fixed command list as `RUN_AS_USER`.
 
+### `#platform-upgrades`: Claude Code on the server, from Discord
+
+A message in `#platform-upgrades` (or `DISCORD_PLATFORM_CHANNEL_ID`) runs `claude --print --permission-mode bypassPermissions --allowedTools "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch"` in `/opt/devenum-ai` as the bot's own OS user, without the workspace-only deny rules of the agent channels (`bot/src/platform.ts`). Treat it as a root shell:
+
+- Only user ids in `DISCORD_ALLOWED_USER_IDS` are served — Administrators are not enough, and an empty list disables the channel. Keep the channel private.
+- Uncommitted changes to tracked files are committed as a `checkpoint:` commit before each run. One run at a time; limit `PLATFORM_TIMEOUT_SECONDS` (default 1 h).
+- A message containing a token or `NAME_TOKEN=value` is deleted from the channel (needs **Manage Messages**) and its secret values are redacted from every reply.
+- Attachments go through the same pipeline as agent chat; replies are split into chunks of at most 1950 characters.
+- The run is detached from the bot, so it survives `pm2 restart devenum-bot`; the restarted bot posts the result.
+
 ### Run
 
 ```bash
