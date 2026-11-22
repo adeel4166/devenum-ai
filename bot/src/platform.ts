@@ -184,12 +184,26 @@ function restoreClaudeOwnership() {
   } catch { /* login not shared */ }
 }
 
+/**
+ * A root run that builds or commits inside a project workspace leaves root-owned files there (.git/index, objects,
+ * .next output). The worker runs git as the agent user, so its next `git stash`/checkout then fails with
+ * "Cannot save the current status" and the task is BLOCKED. Hand everything back to the agent user — except real
+ * .env files, which keep their owner and mode (root:0600) so agents cannot read deployment secrets.
+ */
+const WORKSPACES_DIR = process.env.WORKSPACES_DIR || path.join(PLATFORM_ROOT, "workspaces");
+function restoreWorkspaceOwnership(): Promise<void> {
+  if (process.getuid?.() !== 0 || !fs.existsSync(WORKSPACES_DIR)) return Promise.resolve();
+  return new Promise(resolve => execFile("find", [WORKSPACES_DIR, "-xdev", "-user", "root", "!", "-name", ".env*",
+    "-exec", "chown", "-h", `${AGENT_USER}:${AGENT_USER}`, "{}", "+"], { timeout: 300_000 }, () => resolve()));
+}
+
 /** Waits for the detached CLI to finish, builds the Discord reply, and removes every file of the run. */
 async function collect(r: RunState): Promise<PlatformResult> {
   const pid = () => Number(read(runPath(r.id, "pid")).trim()) || -1;
   for (let i = 0; i < 15 && pid() < 0 && !fs.existsSync(runPath(r.id, "exit")); i++) await sleep(200);
   while (!fs.existsSync(runPath(r.id, "exit")) && alive(pid())) { restoreClaudeOwnership(); await sleep(2_000); }
   restoreClaudeOwnership();
+  await restoreWorkspaceOwnership();
   const exit = read(runPath(r.id, "exit")).trim();
   const out = read(runPath(r.id, "out.txt")).trim(), err = read(runPath(r.id, "err.txt")).trim();
   const ms = Date.now() - new Date(r.startedAt).getTime();
