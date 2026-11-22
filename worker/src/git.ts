@@ -46,11 +46,27 @@ export async function branchExists(ws: string, branch: string) {
  * Checks out task/<id>: reuses an existing branch (e.g. a task re-queued after rejection), otherwise branches from
  * `base` (the parent task's branch for Request-Changes follow-ups, else main). Returns the base actually used.
  */
-export async function checkoutTaskBranch(ws: string, branch: string, base = "main"): Promise<string> {
-  if (await branchExists(ws, branch)) { await git(ws, "checkout", branch); return branch; }
+export interface CheckoutResult { base: string; synced?: "up-to-date" | "merged-main" | "restarted"; archivedBranch?: string; conflicts?: string[] }
+
+export async function checkoutTaskBranch(ws: string, branch: string, base = "main"): Promise<CheckoutResult> {
+  if (await branchExists(ws, branch)) {
+    await git(ws, "checkout", branch);
+    // A re-run must start from the current main: a branch cut from an old main can never merge cleanly.
+    if ((await run(["git", "merge-base", "--is-ancestor", "main", branch], { cwd: ws })).code === 0) return { base: branch, synced: "up-to-date" };
+    const m = await run(["git", "-c", "user.name=Devenum AI Worker", "-c", "user.email=worker@devenum.local", "merge", "--no-edit", "-m", `Sync ${branch} with main`, "main"], { cwd: ws, timeoutMs: 120_000 });
+    if (m.code === 0) return { base: branch, synced: "merged-main" };
+    const conflicts = (await run(["git", "diff", "--name-only", "--diff-filter=U"], { cwd: ws })).stdout.split("\n").filter(Boolean);
+    await run(["git", "merge", "--abort"], { cwd: ws });
+    // Conflicts: keep the old attempt for reference and restart the task from the current main.
+    const archivedBranch = `${branch}-attempt-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`;
+    await git(ws, "checkout", "main");
+    await git(ws, "branch", "-m", branch, archivedBranch);
+    await git(ws, "checkout", "-b", branch, "main");
+    return { base: "main", synced: "restarted", archivedBranch, conflicts };
+  }
   const from = base !== "main" && (await branchExists(ws, base)) ? base : "main";
   await git(ws, "checkout", "-b", branch, from);
-  return from;
+  return { base: from };
 }
 
 export interface BranchResult { statusShort: string; commit: string | null; diffStat: string; changedFiles: string[]; insertions: number; deletions: number }

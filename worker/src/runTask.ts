@@ -86,8 +86,17 @@ export async function executeTask(task: FullTask, runId: number, provider: Provi
     ws = workspacePath(project.slug);
     header.push(`workspace=${ws}`);
     await prepareRepo(ws, `task #${task.id}`);
-    const base = await checkoutTaskBranch(ws, branch, task.parentTaskId ? taskBranch(task.parentTaskId) : "main");
+    const co = await checkoutTaskBranch(ws, branch, task.parentTaskId ? taskBranch(task.parentTaskId) : "main");
+    const base = co.base;
     if (base !== "main" && base !== branch) header.push(`based on ${base} (follow-up of task #${task.parentTaskId})`);
+    if (co.synced === "merged-main") header.push(`${branch} was behind main — merged main into it before the run`);
+    const syncNote: string[] = [];
+    if (co.synced === "restarted") {
+      header.push(`${branch} conflicted with main (${co.conflicts?.join(", ") || "?"}) — previous attempt kept as ${co.archivedBranch}, branch restarted from current main`);
+      syncNote.push(`PLATFORM NOTE: your previous attempt at this task was built on an outdated main and conflicted with work merged since (${co.conflicts?.join(", ") || "several files"}). ` +
+        `This run starts fresh from the current main. The old attempt is preserved read-only in branch ${co.archivedBranch} — inspect it with \`git diff main...${co.archivedBranch}\` or \`git show ${co.archivedBranch}:<path>\`. ` +
+        `First check what main already contains (other tasks may have fixed the same defects); re-apply only what is still missing, adapted to the current code.`);
+    }
 
     const feedback = await prisma.approval.findMany({
       where: { proposal: { taskId: { in: task.parentTaskId ? [task.id, task.parentTaskId] : [task.id] } }, decision: { in: ["REJECTED", "CHANGES_REQUESTED"] }, comment: { not: null } },
@@ -96,7 +105,7 @@ export async function executeTask(task: FullTask, runId: number, provider: Provi
     const decisions = await prisma.projectDecision.findMany({ where: { projectId: project.id }, orderBy: { createdAt: "asc" }, select: { title: true, decision: true, rationale: true } });
     if (decisions.length) header.push(`injected ${decisions.length} pinned project decision(s)`);
     const prompt = buildPrompt({ agent, manifest, project, task, branch, workspace: ws, provider, decisions,
-      reviewFeedback: feedback.map(f => f.comment!).filter(Boolean) });
+      reviewFeedback: [...syncNote, ...feedback.map(f => f.comment!).filter(Boolean)] });
     await flush(true);
 
     const onOutput = (s: string) => { live += s; void flush(); };

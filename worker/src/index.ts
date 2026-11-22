@@ -129,6 +129,11 @@ async function tick() {
     const agent = task.assignedAgent!;
     if (busyProjects.has(task.project.slug) || usedAgents.has(agent.id)) continue;
 
+    // Never cut a task branch while another change in this project is awaiting review/merge: the new branch would
+    // start from a main that is about to change and its merge would conflict (task #64 incident, 2026-11-22).
+    if ((await prisma.proposal.count({ where: { projectId: task.projectId, taskId: { not: task.id }, branchName: { not: null },
+      OR: [{ status: "PENDING" }, { status: "APPROVED", mergeStatus: null }] } })) > 0) continue;
+
     const deps = Array.isArray(task.dependencies) ? (task.dependencies as unknown[]).filter((d): d is number => typeof d === "number") : [];
     if (deps.length && (await prisma.task.count({ where: { id: { in: deps }, status: { not: "DONE" } } })) > 0) continue;
 
